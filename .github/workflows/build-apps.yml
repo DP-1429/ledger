@@ -91,6 +91,18 @@ jobs:
           mkdir -p out
           cp android/app/build/outputs/apk/release/app-release.apk "out/The-Ledger-${VERSION}.apk"
           ls -la out
+      - name: Check the APK
+        working-directory: app
+        run: |
+          APK=$(ls out/*.apk)
+          for f in assets/public/native.js assets/public/native.css res/layout/widget_quick.xml res/xml/shortcuts.xml res/xml/widget_quick_info.xml; do
+            unzip -l "$APK" | grep -q " $f$" && echo "ok  $f" || { echo "::error::missing $f"; exit 1; }
+          done
+          echo "fonts: $(unzip -l "$APK" | grep -c 'assets/public/fonts/')"
+          AAPT2=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 | tail -1)
+          "$AAPT2" dump xmltree --file AndroidManifest.xml "$APK" | grep -E 'package=|versionName|scheme|QuickAddWidget|android.app.shortcuts|appwidget' 
+          "$AAPT2" dump badging "$APK" | grep -E "^package|sdkVersion|application-label" 
+          "$(ls "$ANDROID_HOME"/build-tools/*/apksigner | tail -1)" verify --print-certs "$APK" | grep -E "Signer #1 certificate (DN|SHA-256)"
       - uses: actions/upload-artifact@v4
         with:
           name: android
