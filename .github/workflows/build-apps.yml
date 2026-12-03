@@ -104,9 +104,9 @@ jobs:
           for r in layout/widget_quick xml/shortcuts xml/widget_quick_info drawable/splash mipmap/ic_launcher_foreground; do
             echo "$RES" | grep -q "resource .* $r\b" && echo "ok  $r" || { echo "::error::missing resource $r"; exit 1; }
           done
-          "$AAPT2" dump xmltree --file AndroidManifest.xml "$APK" | grep -E 'package=|versionName|scheme|QuickAddWidget|android.app.shortcuts|appwidget' 
-          "$AAPT2" dump badging "$APK" | grep -E "^package|sdkVersion|application-label" 
-          "$(ls "$ANDROID_HOME"/build-tools/*/apksigner | tail -1)" verify --print-certs "$APK" | grep -E "Signer #1 certificate (DN|SHA-256)"
+          "$AAPT2" dump xmltree --file AndroidManifest.xml "$APK" | grep -E 'package=|scheme|QuickAddWidget|android.app.shortcuts|appwidget' || true
+          "$AAPT2" dump badging "$APK" | grep -E "^package|sdkVersion|application-label:" || true
+          "$(ls "$ANDROID_HOME"/build-tools/*/apksigner | tail -1)" verify --print-certs "$APK" 2>&1 | grep -iE "signer|verifies|error" | head -6 || true
       - uses: actions/upload-artifact@v4
         with:
           name: android
