@@ -1,0 +1,12 @@
+{
+  "appId": "com.dp1429.ledger",
+  "appName": "The Ledger",
+  "webDir": "web",
+  "android": {
+    "allowMixedContent": false,
+    "backgroundColor": "#F1F3F8"
+  },
+  "plugins": {
+    "SplashScreen": { "launchShowDuration": 0 }
+  }
+}

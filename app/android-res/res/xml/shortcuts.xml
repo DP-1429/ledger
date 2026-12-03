@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:enabled="true"
+        android:icon="@drawable/sc_out"
+        android:shortcutId="out"
+        android:shortcutLongLabel="@string/sc_out_long"
+        android:shortcutShortLabel="@string/sc_out">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:data="ledger://add/out"
+            android:targetClass="com.dp1429.ledger.MainActivity"
+            android:targetPackage="com.dp1429.ledger" />
+    </shortcut>
+    <shortcut
+        android:enabled="true"
+        android:icon="@drawable/sc_in"
+        android:shortcutId="in"
+        android:shortcutLongLabel="@string/sc_in_long"
+        android:shortcutShortLabel="@string/sc_in">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:data="ledger://add/in"
+            android:targetClass="com.dp1429.ledger.MainActivity"
+            android:targetPackage="com.dp1429.ledger" />
+    </shortcut>
+    <shortcut
+        android:enabled="true"
+        android:icon="@drawable/sc_transfer"
+        android:shortcutId="transfer"
+        android:shortcutLongLabel="@string/sc_transfer_long"
+        android:shortcutShortLabel="@string/sc_transfer">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:data="ledger://add/transfer"
+            android:targetClass="com.dp1429.ledger.MainActivity"
+            android:targetPackage="com.dp1429.ledger" />
+    </shortcut>
+</shortcuts>

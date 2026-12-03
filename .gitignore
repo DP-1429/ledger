@@ -1,0 +1,10 @@
+node_modules/
+src/.out/
+app/android/
+app/web/native.js
+app/web/native.css
+app/web/fonts/
+app/out/
+desktop/web/
+desktop/dist/
+*.jks

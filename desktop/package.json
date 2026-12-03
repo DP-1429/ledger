@@ -1,0 +1,41 @@
+{
+  "name": "the-ledger",
+  "productName": "The Ledger",
+  "version": "3.1.0",
+  "description": "Private, offline personal finance with an encrypted vault.",
+  "author": "Dhanush B",
+  "license": "UNLICENSED",
+  "private": true,
+  "main": "main.js",
+  "devDependencies": {
+    "electron": "^33.2.0",
+    "electron-builder": "^25.1.8"
+  },
+  "build": {
+    "appId": "com.dp1429.ledger",
+    "productName": "The Ledger",
+    "files": ["main.js", "icon.png", "web/**/*"],
+    "directories": { "output": "dist" },
+    "win": {
+      "target": [{ "target": "nsis", "arch": ["x64"] }],
+      "icon": "icon.png",
+      "artifactName": "The-Ledger-Setup-${version}.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "The Ledger"
+    },
+    "mac": {
+      "target": [{ "target": "dmg", "arch": ["universal"] }],
+      "icon": "icon.png",
+      "category": "public.app-category.finance",
+      "identity": null,
+      "artifactName": "The-Ledger-${version}-mac.${ext}"
+    },
+    "publish": null
+  }
+}

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ledger_splash_bg">#F1F3F8</color>
+    <string name="widget_label">Ledger quick add</string>
+    <string name="widget_desc">Record money out, money in or a transfer in one tap</string>
+    <string name="w_out">↗ Out</string>
+    <string name="w_in">↙ In</string>
+    <string name="w_tr">⇄ Transfer</string>
+    <string name="sc_out">Money out</string>
+    <string name="sc_out_long">Record money out</string>
+    <string name="sc_in">Money in</string>
+    <string name="sc_in_long">Record money in</string>
+    <string name="sc_transfer">Transfer</string>
+    <string name="sc_transfer_long">Transfer or pay a card</string>
+</resources>
