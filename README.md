@@ -19,7 +19,7 @@ There's also a web version at the GitHub Pages address for this repo.
 - `src/` holds the app (one React file and its styles). `python3 src/build.py` builds the web app (repo root) and the bundle for the native apps (`app/web`).
 - `app/` holds the Android wrapper (Capacitor). GitHub Actions generates the Android project, adds the home-screen widget and shortcuts (`app/scripts/patch-android.mjs`), and signs the APK with the `LEDGER_SIGNING` secret.
 - `desktop/` holds the Windows and Mac wrapper (Electron).
-- Pushing a `v*` tag builds everything and publishes a release.
+- Pushing to the `release` branch builds everything and publishes a release for the version in `app/package.json`.
 
 ## Build it yourself in Android Studio
 
