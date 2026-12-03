@@ -20,3 +20,20 @@ There's also a web version at the GitHub Pages address for this repo.
 - `app/` holds the Android wrapper (Capacitor). GitHub Actions generates the Android project, adds the home-screen widget and shortcuts (`app/scripts/patch-android.mjs`), and signs the APK with the `LEDGER_SIGNING` secret.
 - `desktop/` holds the Windows and Mac wrapper (Electron).
 - Pushing a `v*` tag builds everything and publishes a release.
+
+## Build it yourself in Android Studio
+
+You need Node.js 20 and Android Studio (with its bundled JDK 17).
+
+```bash
+git clone https://github.com/DP-1429/ledger
+cd ledger/app
+npm install
+node scripts/build-native.mjs     # fonts + native bridge into web/
+npx cap add android               # creates app/android
+node scripts/patch-android.mjs    # widget, shortcuts, icons, signing
+npx cap sync android
+npx cap open android              # opens the project in Android Studio
+```
+
+In Android Studio, press **Run** with your phone connected (USB debugging on) to install a debug build. For a release APK, set `LEDGER_KEYSTORE` (path to the keystore) and `LEDGER_KS_PASS` (its password) and run **Build → Build App Bundle(s) / APK(s) → Build APK(s)**, or `./gradlew assembleRelease` in `app/android`. Use the same key as the GitHub builds, or Android will refuse to update over an installed copy.
