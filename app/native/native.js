@@ -11,11 +11,35 @@ import { Filesystem, Directory } from '@capacitor/filesystem';
 import { Share } from '@capacitor/share';
 import { Browser } from '@capacitor/browser';
 import { StatusBar, Style } from '@capacitor/status-bar';
+import { LocalNotifications } from '@capacitor/local-notifications';
 
 if (Capacitor.isNativePlatform()) {
   const backHandlers = [];
   const addHandlers = [];
   let pendingAdd = null;
+  const cmdHandlers = [];
+  let pendingCmd = null;
+  const fireCmd = (c) => { if (!c) return; if (cmdHandlers.length) cmdHandlers.forEach((h) => h(c)); else pendingCmd = c; };
+  const REM_MIN = 5000, REM_MAX = 5999;
+  LocalNotifications.createChannel({ id: 'reminders', name: 'Reminders', description: 'Reminders to log your transactions and check balances', importance: 4, visibility: 1 }).catch(() => {});
+  LocalNotifications.registerActionTypes({ types: [
+    { id: 'LOG', actions: [{ id: 'out', title: 'Money out' }, { id: 'in', title: 'Money in' }] },
+    { id: 'CHECK', actions: [{ id: 'check', title: 'Check balances' }] },
+  ] }).catch(() => {});
+  LocalNotifications.addListener('localNotificationActionPerformed', (e) => {
+    const extra = (e && e.notification && e.notification.extra) || {};
+    const a = e && e.actionId;
+    if (a === 'out' || a === 'in') fireCmd('add:' + a);
+    else if (a === 'check') fireCmd('open:accounts');
+    else fireCmd(extra.open || 'add:out');
+  });
+  const toNotif = (r) => ({
+    id: r.id, title: r.title, body: r.body, largeBody: r.body,
+    schedule: { at: new Date(r.at), allowWhileIdle: true },
+    channelId: 'reminders', smallIcon: 'ic_stat_ledger', iconColor: '#2B45D4',
+    actionTypeId: r.kind === 'check' ? 'CHECK' : 'LOG', autoCancel: true,
+    extra: { open: r.open || 'add:out' },
+  });
   const parseAdd = (url) => { const m = /^ledger:\/\/add\/(out|in|transfer)/.exec(url || ''); return m ? m[1] : null; };
   const fireAdd = (type) => {
     if (!type) return;
@@ -58,6 +82,28 @@ if (Capacitor.isNativePlatform()) {
     async openFile(name, blob) {
       const uri = await writeTemp(name, blob);
       await Share.share({ title: name, files: [uri], dialogTitle: 'Open with' });
+    },
+    onCommand(handler) {
+      cmdHandlers.push(handler);
+      if (pendingCmd) { const c = pendingCmd; pendingCmd = null; setTimeout(() => handler(c), 300); }
+      return () => { const i = cmdHandlers.indexOf(handler); if (i >= 0) cmdHandlers.splice(i, 1); };
+    },
+    async requestNotify() {
+      let p = await LocalNotifications.checkPermissions();
+      if (p.display !== 'granted') p = await LocalNotifications.requestPermissions();
+      return p.display === 'granted' ? 'granted' : 'denied';
+    },
+    async setReminders(plan) {
+      const pending = await LocalNotifications.getPending().catch(() => ({ notifications: [] }));
+      const old = (pending.notifications || []).filter((n) => n.id >= REM_MIN && n.id <= REM_MAX).map((n) => ({ id: n.id }));
+      if (old.length) await LocalNotifications.cancel({ notifications: old }).catch(() => {});
+      if (!plan || !plan.length) return;
+      const p = await LocalNotifications.checkPermissions();
+      if (p.display !== 'granted') return;
+      await LocalNotifications.schedule({ notifications: plan.map(toNotif) });
+    },
+    async testNotify(title, body) {
+      await LocalNotifications.schedule({ notifications: [toNotif({ id: REM_MAX, at: Date.now() + 2000, title, body, open: 'add:out' })] });
     },
     openUrl(url) { return Browser.open({ url }); },
     setTheme(theme) {

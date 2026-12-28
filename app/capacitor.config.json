@@ -7,6 +7,12 @@
     "backgroundColor": "#F1F3F8"
   },
   "plugins": {
-    "SplashScreen": { "launchShowDuration": 0 }
+    "SplashScreen": {
+      "launchShowDuration": 0
+    },
+    "LocalNotifications": {
+      "smallIcon": "ic_stat_ledger",
+      "iconColor": "#2B45D4"
+    }
   }
 }

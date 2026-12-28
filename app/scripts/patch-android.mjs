@@ -44,6 +44,10 @@ m = m.replace(launcher, `$1
 
             <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts" />`);
 must(m.includes('</application>'), 'no </application> in manifest');
+// notifications: permission prompt (Android 13+) and on-time delivery for reminders
+for (const perm of ['android.permission.POST_NOTIFICATIONS', 'android.permission.SCHEDULE_EXACT_ALARM', 'android.permission.USE_EXACT_ALARM', 'android.permission.RECEIVE_BOOT_COMPLETED']) {
+  if (!m.includes(`"${perm}"`)) m = m.replace('</manifest>', `    <uses-permission android:name="${perm}" />\n</manifest>`);
+}
 m = m.replace('</application>', `
         <receiver
             android:name=".QuickAddWidget"
