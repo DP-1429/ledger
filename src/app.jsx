@@ -4,7 +4,7 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback, createContext, useContext } from "react";
 import { createRoot } from "react-dom/client";
 
-const APP_VERSION = "3.1.0";
+const APP_VERSION = "3.2.0";
 const REPO = "DP-1429/ledger";
 const native = () => window.LedgerNative || null;
 const PLATFORM = window.LedgerNative ? "android" : /Electron\//.test(navigator.userAgent) ? "desktop" : "web";
@@ -42,7 +42,7 @@ const ordinal = (n) => { const s = ["th", "st", "nd", "rd"], v = n % 100; return
 const fmtBytes = (b) => b > 1048576 ? (b / 1048576).toFixed(1) + " MB" : Math.max(1, Math.round(b / 1024)) + " KB";
 const cmpVer = (a, b) => { const x = String(a).split(".").map(Number), y = String(b).split(".").map(Number); for (let i = 0; i < 3; i++) { if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) - (y[i] || 0); } return 0; };
 
-const KEYS = { data: "ledger:data:v3", oldData: "ledger:data:v2", theme: "ledger:theme", last: "ledger:last", hide: "ledger:hide", vault: "ledger:vault:v1", lock: "ledger:applock", upd: "ledger:update" };
+const KEYS = { data: "ledger:data:v3", oldData: "ledger:data:v2", theme: "ledger:theme", last: "ledger:last", hide: "ledger:hide", vault: "ledger:vault:v1", lock: "ledger:applock", upd: "ledger:update", rem: "ledger:reminders", remAsked: "ledger:remAsked" };
 const lsGet = (k) => { try { const s = localStorage.getItem(k); return s ? JSON.parse(s) : null; } catch (e) { return null; } };
 const lsSet = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch (e) { return false; } };
 const lsDel = (k) => { try { localStorage.removeItem(k); } catch (e) {} };
@@ -70,6 +70,7 @@ const CATS = [
   { id: "other", name: "Other", icon: "dots", tone: "slate", kind: "expense" },
   { id: "invest", name: "Investments", icon: "pie", tone: "teal", kind: "expense", nonSpend: true },
   { id: "cardbill", name: "Card bill", icon: "card", tone: "slate", kind: "expense", nonSpend: true, hidden: true },
+  { id: "adjust", name: "Balance correction", icon: "sliders", tone: "slate", kind: "expense", nonSpend: true, hidden: true },
   { id: "salary", name: "Salary", icon: "cash", tone: "green", kind: "income" },
   { id: "freelance", name: "Side income", icon: "briefcase", tone: "teal", kind: "income" },
   { id: "interest", name: "Interest", icon: "percent", tone: "teal", kind: "income" },
@@ -77,6 +78,7 @@ const CATS = [
   { id: "reimburse", name: "Reimbursement", icon: "briefcase", tone: "violet", kind: "income" },
   { id: "gift_in", name: "Gift received", icon: "gift", tone: "rose", kind: "income" },
   { id: "other_in", name: "Other", icon: "dots", tone: "slate", kind: "income" },
+  { id: "adjust_in", name: "Balance correction", icon: "sliders", tone: "slate", kind: "income", nonIncome: true, hidden: true },
 ];
 const TRANSFER_CAT = { id: "transfer", name: "Transfer", icon: "flow", tone: "blue", kind: "transfer" };
 const allCats = (data) => [...CATS, ...(data.customCats || []).map((c) => ({ icon: "tag", tone: "slate", kind: "expense", ...c }))];
@@ -165,6 +167,69 @@ function cardStatus(c, today = startOfToday()) {
   return { label: "No bill due", tone: "muted", due, stmt, next };
 }
 
+/* ───────────── cash in hand & balance checks ─────────────
+   An account with kind "cash" is the wallet. A balance check that doesn't match
+   leaves a flag: diff = app balance minus the real balance. Entries made to explain
+   it carry fixes: flag.id, and the flag clears itself once they add up. */
+const isCash = (a) => !!a && a.kind === "cash";
+const cashAcc = (data) => data.accounts.find(isCash);
+const accIcon = (a) => (isCash(a) ? "cash" : "bank");
+const round2 = (x) => Math.round(x * 100) / 100;
+function effectOn(t, accId) {
+  const a = num(t.amount);
+  if (t.kind === "income") return t.sourceType !== "card" && t.sourceId === accId ? a : 0;
+  if (t.kind === "expense") return t.sourceType !== "card" && t.sourceId === accId ? -a : 0;
+  if (t.kind === "transfer") return (t.sourceId === accId ? -a : 0) + (t.toType !== "card" && t.toId === accId ? a : 0);
+  return 0;
+}
+function flagLeft(data, acc) {
+  const f = acc && acc.flag; if (!f) return 0;
+  return round2(num(f.diff) + data.transactions.reduce((s, t) => s + (t.fixes === f.id ? effectOn(t, acc.id) : 0), 0));
+}
+function settleFlags(d) {
+  const cleared = [];
+  d.accounts.forEach((a) => { if (a.flag && Math.abs(flagLeft(d, a)) < 0.5) { a.lastMatch = todayISO(); delete a.flag; cleared.push(a.name); } });
+  return cleared;
+}
+function diffText(diff, acc) {
+  const amt = money(Math.abs(diff));
+  if (isCash(acc)) return diff > 0 ? `You have ${amt} less cash than the app shows` : `You have ${amt} more cash than the app shows`;
+  return diff > 0 ? `The app shows ${amt} more than ${acc.name}` : `${acc.name} has ${amt} more than the app shows`;
+}
+const lastEntryAt = (data) => data.transactions.reduce((m, t) => { const d = parseISO(t.date); return Math.max(m, num(t.at) || (d ? d.getTime() + 12 * 3600000 : 0)); }, 0);
+
+/* ───────────── reminders ─────────────
+   The app plans the next three weeks of notifications and hands them to the
+   Android or desktop shell, which schedules them. Re-planned on every change. */
+const REM_BASE = 5000;
+const DEFAULT_REM = { on: false, times: ["13:00", "18:00", "22:00"], skipRecent: true, weekly: false };
+const remBridge = () => { const n = native(); if (n && n.setReminders) return n; const d = window.LedgerDesktop; return d && d.setReminders ? d : null; };
+const fmtTime = (hm) => { const [h, m] = hm.split(":").map(Number); const d = new Date(); d.setHours(h, m, 0, 0); return d.toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit" }); };
+function planReminders(rem, lastAt, now = Date.now()) {
+  const out = [];
+  if (!rem || (!rem.on && !rem.weekly)) return out;
+  const times = [...new Set((rem.times || []).filter((x) => /^\d{1,2}:\d{2}$/.test(x)))].sort();
+  for (let d = 0; d < 21; d++) {
+    const day = new Date(now); day.setHours(0, 0, 0, 0); day.setDate(day.getDate() + d);
+    if (rem.on) times.forEach((tm, i) => {
+      const [h, m] = tm.split(":").map(Number);
+      const at = new Date(day); at.setHours(h, m, 0, 0); const ts = at.getTime();
+      if (ts <= now + 30000) return;
+      if (rem.skipRecent && lastAt && ts > lastAt && ts - lastAt < 2 * 3600000) return;
+      const since = lastAt ? Math.floor((ts - lastAt) / 86400000) : 0;
+      const body = since >= 2 ? `Your last entry was ${since} days ago. Add what you've spent since, while you still remember.`
+        : h < 15 ? "Spent anything this morning? Log it in a few seconds."
+        : h < 20 ? "Time to log today's spends." : "Before you sleep: add today's spends and income.";
+      out.push({ id: REM_BASE + d * 10 + i, at: ts, title: since >= 2 ? "Catch up on your spends" : "Update The Ledger", body, open: "add:out", kind: "log" });
+    });
+    if (rem.weekly && day.getDay() === 0) {
+      const at = new Date(day); at.setHours(20, 0, 0, 0);
+      if (at.getTime() > now + 30000) out.push({ id: REM_BASE + 600 + d, at: at.getTime(), title: "Weekly balance check", body: "Compare your bank apps and cash with The Ledger, and flag anything that's off.", open: "open:accounts", kind: "check" });
+    }
+  }
+  return out;
+}
+
 /* ───────────── data model ───────────── */
 const DEFAULT_DATA = {
   v: 3, accounts: [], cards: [], emis: [], lending: [],
@@ -195,6 +260,7 @@ function normalize(raw, navsDoc) {
     if (n && !m.scheme) { m.scheme = { code: String(n.schemeCode), name: n.schemeName }; m.nav = { value: num(n.nav), date: n.navDate }; }
   });
   delete out.navCache;
+  out.accounts.forEach((a) => { if (!a.kind) a.kind = "bank"; });
   const cardNames = out.cards.map((c) => c.name);
   out.transactions.forEach((t) => {
     if (!t.kind) t.kind = "expense";
@@ -219,7 +285,7 @@ function monthStats(data, mk) {
   const txs = data.transactions.filter((t) => (t.date || "").slice(0, 7) === mk);
   let spent = 0, income = 0; const byCat = {}; const byDay = {};
   txs.forEach((t) => {
-    if (t.kind === "income") income += num(t.amount);
+    if (t.kind === "income" && !catOf(data, t.category, t.kind).nonIncome) income += num(t.amount);
     if (isSpend(data, t)) {
       spent += num(t.amount);
       byCat[t.category] = (byCat[t.category] || 0) + num(t.amount);
@@ -242,7 +308,9 @@ function avgMonthlySpend(data) {
 
 function computeTotals(data) {
   const pending = (l) => (l.status || "pending") === "pending";
-  const totalBank = data.accounts.reduce((s, a) => s + num(a.balance), 0);
+  const totalBank = data.accounts.reduce((s, a) => s + num(a.balance), 0); // banks + cash in hand
+  const totalCash = data.accounts.filter(isCash).reduce((s, a) => s + num(a.balance), 0);
+  const totalInBanks = totalBank - totalCash;
   const totalCardLimit = data.cards.reduce((s, c) => s + num(c.limit), 0);
   const totalCardOwed = data.cards.reduce((s, c) => s + cardOwed(c), 0);
   const totalBilled = data.cards.reduce((s, c) => s + Math.max(0, num(c.billed)), 0);
@@ -277,7 +345,7 @@ function computeTotals(data) {
   if (monthlyOutgo > 0) { score += Math.min(100, (runwayMonths / bufferMonths) * 100) * 0.4; parts += 0.4; }
   const healthScore = parts > 0 ? score / parts : totalBank > 0 ? 75 : 40;
   return {
-    totalBank, totalCardLimit, totalCardOwed, totalBilled, utilization,
+    totalBank, totalCash, totalInBanks, totalCardLimit, totalCardOwed, totalBilled, utilization,
     totalEMIMonthly, totalEMIOutstanding, totalLent, totalBorrowed, totalReimb,
     totalMonthlySip, totalMFInvested, totalMFValue, totalEpf, totalEpfMonthly, totalFD, totalOther, totalInvestments,
     income, livingCost, spendMonths: spend.months, monthlyOutgo, netWorth, monthlySurplus, runwayMonths, bufferMonths, emiRatio, healthScore,
@@ -492,6 +560,9 @@ const ICONS = {
   note: ["M5 3h14v18H5z", "M9 8h6", "M9 12h6", "M9 16h4"],
   wifiOff: ["M2 2l20 20", "M8.5 16.5a5 5 0 0 1 7 0", "M5 12.9a10 10 0 0 1 5.2-2.8", "M19 12.9a10 10 0 0 0-2.2-1.6", "M12 20h.01"],
   external: ["M14 4h6v6", "M20 4l-9 9", "M18 14v6H4V6h6"],
+  bell: ["M6 8a6 6 0 0 1 12 0c0 7 3 8 3 8H3s3-1 3-8", "M10.3 21a1.9 1.9 0 0 0 3.4 0"],
+  flag: ["M5 21V4", "M5 4h11l-2 4 2 4H5"],
+  scale: ["M12 3v18", "M7 21h10", "M5 7h14", "M5 7l-3 6a3 3 0 0 0 6 0z", "M19 7l-3 6a3 3 0 0 0 6 0z"],
 };
 function Icon({ name, size = 18, stroke = 1.8, className }) {
   const parts = ICONS[name] || [];
@@ -712,7 +783,7 @@ function ActionSheet({ title, desc, amount, direction = "out", confirmLabel, onC
 }
 
 /* ───────────── quick add / edit transaction ───────────── */
-function TxnSheet({ initial, initialKind = "expense", onClose }) {
+function TxnSheet({ initial, initialKind = "expense", preset = {}, onClose }) {
   const { data, actions } = useApp();
   const editing = !!initial;
   const last = lsGet(KEYS.last) || {};
@@ -722,12 +793,13 @@ function TxnSheet({ initial, initialKind = "expense", onClose }) {
     return data.accounts.some((a) => a.id === id);
   };
   const defaultSrc = (kind) => validSrc(last[kind], kind) ? last[kind] : data.accounts[0] ? "account:" + data.accounts[0].id : kind === "expense" && data.cards[0] ? "card:" + data.cards[0].id : "";
-  const [kind, setKind] = useState(initial ? initial.kind : initialKind);
-  const [amt, setAmt] = useState(initial ? String(initial.amount) : "");
-  const [cat, setCat] = useState(initial ? initial.category || "" : "");
-  const [src, setSrc] = useState(initial ? `${initial.sourceType || "account"}:${initial.sourceId}` : defaultSrc(initialKind));
-  const [to, setTo] = useState(initial && initial.kind === "transfer" ? `${initial.toType}:${initial.toId}` : "");
-  const [note, setNote] = useState(initial ? initial.note || "" : "");
+  const k0 = initial ? initial.kind : preset.kind || initialKind;
+  const [kind, setKind] = useState(k0);
+  const [amt, setAmt] = useState(initial ? String(initial.amount) : preset.amount ? String(round2(preset.amount)) : "");
+  const [cat, setCat] = useState(initial ? initial.category || "" : preset.cat || "");
+  const [src, setSrc] = useState(initial ? `${initial.sourceType || "account"}:${initial.sourceId}` : preset.src && validSrc(preset.src, k0) ? preset.src : defaultSrc(k0));
+  const [to, setTo] = useState(initial && initial.kind === "transfer" ? `${initial.toType}:${initial.toId}` : preset.to || "");
+  const [note, setNote] = useState(initial ? initial.note || "" : preset.note || "");
   const [date, setDate] = useState(initial ? initial.date : todayISO());
   const [err, setErr] = useState("");
   const [moreCats, setMoreCats] = useState(false);
@@ -742,11 +814,11 @@ function TxnSheet({ initial, initialKind = "expense", onClose }) {
   const PRIMARY = kind === "expense" ? 11 : 99;
   const shownCats = moreCats || cats.findIndex((c) => c.id === cat) >= PRIMARY ? cats : cats.slice(0, PRIMARY);
   const sources = [
-    ...data.accounts.map((a) => ({ key: "account:" + a.id, name: a.name, icon: "bank" })),
+    ...data.accounts.map((a) => ({ key: "account:" + a.id, name: a.name, icon: accIcon(a) })),
     ...(kind === "expense" ? data.cards.map((c) => ({ key: "card:" + c.id, name: c.name, icon: "card" })) : []),
   ];
   const targets = [
-    ...data.accounts.filter((a) => "account:" + a.id !== src).map((a) => ({ key: "account:" + a.id, name: a.name, icon: "bank" })),
+    ...data.accounts.filter((a) => "account:" + a.id !== src).map((a) => ({ key: "account:" + a.id, name: a.name, icon: accIcon(a) })),
     ...data.cards.map((c) => ({ key: "card:" + c.id, name: c.name, icon: "card" })),
   ];
   const y = new Date(); y.setDate(y.getDate() - 1); const yISO = isoOf(y);
@@ -759,7 +831,8 @@ function TxnSheet({ initial, initialKind = "expense", onClose }) {
     if (kind === "transfer" && !to) { setErr("Choose where the money went."); return; }
     const [sourceType, sourceId] = src.split(":");
     const s = sourceType === "card" ? data.cards.find((c) => c.id === sourceId) : data.accounts.find((a) => a.id === sourceId);
-    const t = { id: initial ? initial.id : uid(), kind, amount: Math.round(v * 100) / 100, sourceType, sourceId, sourceName: s ? s.name : "", note: note.trim(), date: date || todayISO() };
+    const t = { id: initial ? initial.id : uid(), kind, amount: Math.round(v * 100) / 100, sourceType, sourceId, sourceName: s ? s.name : "", note: note.trim(), date: date || todayISO(), at: initial ? initial.at || Date.now() : Date.now() };
+    const fixes = initial ? initial.fixes : preset.fixes; if (fixes) t.fixes = fixes;
     if (kind === "transfer") {
       const [toType, toId] = to.split(":");
       const tt = toType === "card" ? data.cards.find((c) => c.id === toId) : data.accounts.find((a) => a.id === toId);
@@ -771,7 +844,7 @@ function TxnSheet({ initial, initialKind = "expense", onClose }) {
   };
 
   const noSources = !sources.length;
-  const title = editing ? "Edit transaction" : kind === "income" ? "Money in" : kind === "transfer" ? "Transfer" : "Money out";
+  const title = editing ? "Edit transaction" : preset.title || (kind === "income" ? "Money in" : kind === "transfer" ? "Transfer" : "Money out");
   return (
     <Sheet title={title} onClose={onClose} className="txn-sheet"
       footer={noSources ? null : <>
@@ -780,6 +853,7 @@ function TxnSheet({ initial, initialKind = "expense", onClose }) {
         <Btn variant="primary" icon="check" onClick={submit}>{editing ? "Save changes" : "Save"}</Btn>
       </>}>
       <div className="form-grid" onKeyDown={enterSubmits(submit)}>
+        {preset.hint && <div className="cycle-preview"><Icon name="info" size={16} /><span>{preset.hint}</span></div>}
         <Seg label="Type" className="seg-full" value={kind} onChange={switchKind}
           options={[{ value: "expense", label: "Money out" }, { value: "income", label: "Money in" }, { value: "transfer", label: "Transfer" }]} />
         {noSources ? (
@@ -1057,7 +1131,7 @@ const NAV = [
 const SUBTITLES = {
   tx: "Every rupee in, out and between your accounts.",
   spending: "Where your money went, by category.",
-  accounts: "Balances you keep up to date by hand.",
+  accounts: "Your bank balances and cash in hand.",
   cards: "Bills, due dates and what you've spent since.",
   emis: "Monthly instalments you're paying off.",
   lending: "Money owed to you, and money you owe.",
@@ -1083,6 +1157,8 @@ function App() {
   const [updateReady, setUpdateReady] = useState(false);
   const [release, setRelease] = useState(() => lsGet(KEYS.upd));
   const [locked, setLocked] = useState(() => !!lsGet(KEYS.lock) && !!lsGet(KEYS.vault));
+  const [rem, setRem] = useState(() => ({ ...DEFAULT_REM, ...(lsGet(KEYS.rem) || {}) }));
+  const [remTick, setRemTick] = useState(0);
   const latest = useRef(data);
   const toastTimer = useRef(null);
   const hiddenAt = useRef(0);
@@ -1106,6 +1182,7 @@ function App() {
       if (document.visibilityState === "hidden") { lsSet(KEYS.data, latest.current); hiddenAt.current = Date.now(); }
       else {
         const d = clone(latest.current); if (rollCards(d)) { latest.current = d; setData(d); }
+        setRemTick((x) => x + 1);
         if (lsGet(KEYS.lock) && lsGet(KEYS.vault) && hiddenAt.current && Date.now() - hiddenAt.current > 60000) setLocked(true);
       }
     };
@@ -1128,8 +1205,11 @@ function App() {
 
   const act = useCallback((fn, label) => {
     const prev = latest.current; const d = clone(prev); fn(d); d.updatedAt = Date.now();
+    const cleared = settleFlags(d);
     latest.current = d; setData(d);
-    if (label) showToast(label, prev);
+    const extra = cleared.length ? `${cleared.join(" and ")} ${cleared.length > 1 ? "match" : "matches"} again` : "";
+    const msg = label && extra ? `${label}. ${extra}` : label || extra;
+    if (msg) showToast(msg, prev);
   }, [showToast]);
   const replaceData = useCallback((d) => { latest.current = d; setData(d); }, []);
 
@@ -1174,7 +1254,8 @@ function App() {
 
   const actions = useMemo(() => {
     const list = (d, path) => path.split(".").reduce((o, k) => o[k], d);
-    const logTxn = (d, t) => { const full = { id: uid(), date: todayISO(), ...t }; applyTxn(d, full, 1); d.transactions.unshift(full); };
+    const logTxn = (d, t) => { const full = { id: uid(), date: todayISO(), at: Date.now(), ...t }; applyTxn(d, full, 1); d.transactions.unshift(full); };
+    const accOf = (d, id) => d.accounts.find((x) => x.id === id);
     return {
       upsert: (path, item, extra, label) => act((d) => {
         const l = list(d, path);
@@ -1219,6 +1300,18 @@ function App() {
         const e = d.investments.epf.find((x) => x.id === epfId); if (!e) return;
         e.balance = num(e.balance) + num(e.monthlyContribution); e.lastContributionMonth = monthKey(); e.contributionsCount = num(e.contributionsCount) + 1;
       }, "EPF contribution added"),
+      flagBalance: (accId, actual) => {
+        const id = "f_" + uid();
+        act((d) => { const a = accOf(d, accId); if (!a) return; a.flag = { id, actual: num(actual), app: num(a.balance), diff: round2(num(a.balance) - num(actual)), on: todayISO(), at: Date.now() }; }, "Difference flagged");
+        return id;
+      },
+      matchBalance: (accId) => act((d) => { const a = accOf(d, accId); if (!a) return; a.lastMatch = todayISO(); delete a.flag; }, "Marked as matching"),
+      correctBalance: (accId, diff, flagId) => act((d) => {
+        const a = accOf(d, accId); if (!a || Math.abs(diff) < 0.01) return;
+        logTxn(d, { kind: diff > 0 ? "expense" : "income", category: diff > 0 ? "adjust" : "adjust_in", amount: Math.abs(round2(diff)), sourceType: "account", sourceId: accId, sourceName: a.name, note: `Balance correction (matched to ${isCash(a) ? "counted cash" : "bank"})`, ...(flagId ? { fixes: flagId } : {}) });
+        if (!flagId) { a.lastMatch = todayISO(); delete a.flag; }
+      }, "Balance corrected"),
+      dismissFlag: (accId) => act((d) => { const a = accOf(d, accId); if (a) delete a.flag; }, "Flag removed"),
       setData: (fn, label) => act(fn, label),
       refreshNavs,
     };
@@ -1226,21 +1319,43 @@ function App() {
 
   const openForm = useCallback((title, fields, initial, onSave, saveLabel, note) =>
     setSheet(<FormSheet title={title} fields={fields} initial={initial} onSave={onSave} onClose={closeSheet} saveLabel={saveLabel} note={note} />), [closeSheet]);
-  const openTxn = useCallback((kind, initial) => setSheet(<TxnSheet key={uid()} initialKind={kind} initial={initial} onClose={closeSheet} />), [closeSheet]);
+  const openTxn = useCallback((kind, initial, preset) => setSheet(<TxnSheet key={uid()} initialKind={kind} initial={initial} preset={preset || {}} onClose={closeSheet} />), [closeSheet]);
   const openAction = useCallback((props) => setSheet(<ActionSheet {...props} onClose={closeSheet} />), [closeSheet]);
   const openSettings = useCallback(() => setSheet(<SettingsSheet onClose={closeSheet} />), [closeSheet]);
   const go = useCallback((t, filter) => { setTab(t); setSheet(null); if (filter) setTxFilter((f) => ({ ...f, ...filter })); try { window.scrollTo({ top: 0 }); } catch (e) {} }, []);
 
   // quick-add entry points: ?add= (web shortcuts), the Android widget/shortcuts, the desktop jump list
+  const runCmd = useCallback((c) => {
+    if (!c) return;
+    const [k, v] = String(c).includes(":") ? String(c).split(":") : ["add", String(c)];
+    if (k === "add" && ADD_KIND[v]) openTxn(ADD_KIND[v]);
+    else if (k === "open" && NAV.some((x) => x.id === v)) go(v);
+  }, [openTxn, go]);
   useEffect(() => {
-    const p = new URLSearchParams(location.search); const a = p.get("add");
-    if (a && ADD_KIND[a]) { openTxn(ADD_KIND[a]); try { history.replaceState(null, "", location.pathname); } catch (e) {} }
-    const onAdd = (e) => { const k = ADD_KIND[e.detail]; if (k) openTxn(k); };
+    const p = new URLSearchParams(location.search); const a = p.get("add"), c = p.get("cmd");
+    if (a || c) { runCmd(c || "add:" + a); try { history.replaceState(null, "", location.pathname); } catch (e) {} }
+    const onAdd = (e) => runCmd(String(e.detail).includes(":") ? e.detail : "add:" + e.detail);
     window.addEventListener("ledger-add", onAdd);
-    const n = native();
-    const off = n && n.onAdd ? n.onAdd((t) => { if (ADD_KIND[t]) openTxn(ADD_KIND[t]); }) : null;
-    return () => { window.removeEventListener("ledger-add", onAdd); if (off) off(); };
-  }, [openTxn]);
+    const n = native(), dk = window.LedgerDesktop;
+    const offs = [n && n.onAdd ? n.onAdd((t) => runCmd("add:" + t)) : null, n && n.onCommand ? n.onCommand(runCmd) : null, dk && dk.onCommand ? dk.onCommand(runCmd) : null];
+    return () => { window.removeEventListener("ledger-add", onAdd); offs.forEach((f) => f && f()); };
+  }, [runCmd]);
+  // reminders: re-plan whenever settings or entries change, and when the app comes back
+  useEffect(() => {
+    lsSet(KEYS.rem, rem);
+    const b = remBridge(); if (!b) return;
+    const t = setTimeout(() => { try { Promise.resolve(b.setReminders(planReminders(rem, lastEntryAt(latest.current)))).catch(() => {}); } catch (e) {} }, 800);
+    return () => clearTimeout(t);
+  }, [rem, data.transactions, remTick]);
+  const enableReminders = useCallback(async (field = "on") => {
+    const b = remBridge(); if (!b) return false;
+    let p = "granted";
+    try { p = b.requestNotify ? await b.requestNotify() : "granted"; } catch (e) { p = "denied"; }
+    lsSet(KEYS.remAsked, true);
+    if (p !== "granted") { showToast(PLATFORM === "android" ? "Notifications are off for The Ledger. Turn them on in Settings → Apps → The Ledger → Notifications." : "Notifications are blocked. Allow them for The Ledger in your system settings."); return false; }
+    setRem((r) => ({ ...r, [field]: true }));
+    return true;
+  }, [showToast]);
   // Android back button: close the open sheet, then go back to Overview, then leave the app
   useEffect(() => {
     const n = native(); if (!n || !n.onBack) return;
@@ -1251,7 +1366,7 @@ function App() {
     });
   }, []);
 
-  const ctx = { data, totals, actions, openSheet, closeSheet, openForm, openTxn, openAction, openSettings, go, theme, setTheme, online, navBusy, showToast, replaceData, txFilter, setTxFilter, setLocked, release, runUpdateCheck };
+  const ctx = { data, totals, actions, openSheet, closeSheet, openForm, openTxn, openAction, openSettings, go, theme, setTheme, online, navBusy, showToast, replaceData, txFilter, setTxFilter, setLocked, release, runUpdateCheck, rem, setRem, enableReminders };
 
   if (locked) return <AppCtx.Provider value={ctx}><LockScreen onUnlock={() => setLocked(false)} /></AppCtx.Provider>;
 
@@ -1440,6 +1555,8 @@ function SettingsSheet({ onClose }) {
           </div>
         </div>
 
+        <RemindersBlock />
+
         <div className="settings-block">
           <h4 className="block-h">Privacy</h4>
           <label className="switch-row">
@@ -1487,7 +1604,11 @@ function SettingsSheet({ onClose }) {
 
 /* ───────────── overview ───────────── */
 function Overview() {
-  const { data, totals: t, go, openTxn, openSettings } = useApp();
+  const { data, totals: t, go, openTxn, openSettings, openSheet, closeSheet, rem, enableReminders } = useApp();
+  const [remAsked, setRemAsked] = useState(() => !!lsGet(KEYS.remAsked));
+  const flagged = data.accounts.filter((a) => a.flag);
+  const lastAt = lastEntryAt(data);
+  const daysAgo = lastAt ? Math.floor((Date.now() - lastAt) / 86400000) : null;
   const [hidden, setHidden] = useState(() => !!lsGet(KEYS.hide));
   const toggleHide = () => { setHidden((h) => { lsSet(KEYS.hide, !h); return !h; }); };
   const show = (v) => (hidden ? "₹ ••••" : v);
@@ -1503,8 +1624,9 @@ function Overview() {
           <button type="button" className="hero-eye" onClick={toggleHide} aria-label={hidden ? "Show amounts" : "Hide amounts"} title={hidden ? "Show amounts" : "Hide amounts"}><Icon name={hidden ? "eye" : "eyeOff"} size={17} /></button>
         </div>
         <div className="hero-value num">{show(money(t.netWorth))}</div>
-        <div className="hero-split">
-          <div><span>In banks</span><b className="num">{show(compact(t.totalBank))}</b></div>
+        <div className="hero-split" style={{ gridTemplateColumns: `repeat(${cashAcc(data) ? 4 : 3}, minmax(0, 1fr))` }}>
+          <div><span>In banks</span><b className="num">{show(compact(t.totalInBanks))}</b></div>
+          {cashAcc(data) && <div><span>Cash</span><b className="num">{show(compact(t.totalCash))}</b></div>}
           <div><span>Invested</span><b className="num">{show(compact(t.totalInvestments))}</b></div>
           <div><span>Card dues</span><b className="num">{show(compact(t.totalCardOwed))}</b></div>
         </div>
@@ -1515,7 +1637,7 @@ function Overview() {
           { icon: "out", tone: "rose", label: "Money out", on: () => openTxn("expense") },
           { icon: "in", tone: "green", label: "Money in", on: () => openTxn("income") },
           { icon: "flow", tone: "blue", label: "Transfer", on: () => openTxn("transfer") },
-          { icon: "card", tone: "violet", label: "Pay a card", on: () => go("cards") },
+          { icon: "cash", tone: "amber", label: "Cash in hand", on: () => openSheet(<CashSheet onClose={closeSheet} />) },
         ].map((q) => <button key={q.label} type="button" className="quick-btn" onClick={q.on}><Chip tone={q.tone} icon={q.icon} size={46} /><span>{q.label}</span></button>)}
       </div>
 
@@ -1527,6 +1649,15 @@ function Overview() {
       )}
       {setupCards.length > 0 && (
         <div className="nudge warn"><Icon name="card" size={18} /><span>Add the bill generation day for {setupCards.map((c) => c.name).join(", ")} so due dates follow your real billing cycle.</span><Btn size="sm" onClick={() => go("cards")}>Set up</Btn></div>
+      )}
+      {flagged.length > 0 && (
+        <div className="nudge warn"><Icon name="flag" size={18} /><span>{flagged.length === 1 ? `${diffText(flagLeft(data, flagged[0]), flagged[0])}.` : `${flagged.length} balances don't match: ${flagged.map((a) => `${a.name} (${money(Math.abs(flagLeft(data, a)))})`).join(", ")}.`}</span><Btn size="sm" onClick={() => go("accounts")}>Review</Btn></div>
+      )}
+      {!empty && daysAgo !== null && daysAgo >= 2 && (
+        <div className="nudge warn"><Icon name="clock" size={18} /><span>Your last entry was {daysAgo} days ago. Add what you've spent since, while you still remember.</span><Btn size="sm" onClick={() => openTxn("expense")}>Catch up</Btn></div>
+      )}
+      {!empty && PLATFORM !== "web" && !rem.on && !remAsked && (
+        <div className="nudge"><Icon name="bell" size={18} /><span>Get a reminder to log your spends at 1 PM, 6 PM and 10 PM.</span><Btn size="sm" variant="primary" onClick={() => enableReminders()}>Turn on</Btn><Btn size="sm" variant="ghost" onClick={() => { lsSet(KEYS.remAsked, true); setRemAsked(true); }}>Not now</Btn></div>
       )}
       {backupStale && (
         <div className="nudge"><Icon name="download" size={18} /><span>{data.lastBackupAt ? "It's been a while since your last backup." : "Your data is only on this device."} Save a backup so you can't lose it.</span><Btn size="sm" onClick={openSettings}>Back up</Btn></div>
@@ -1678,7 +1809,7 @@ function ForecastPanel() {
 function BreakdownPanel() {
   const { totals: t } = useApp();
   const parts = [
-    { name: "Bank", value: t.totalBank, cls: "blue" }, { name: "Investments", value: t.totalInvestments, cls: "teal" },
+    { name: "Bank", value: t.totalInBanks, cls: "blue" }, { name: "Cash", value: t.totalCash, cls: "green" }, { name: "Investments", value: t.totalInvestments, cls: "teal" },
     { name: "Owed to you", value: t.totalLent, cls: "violet" }, { name: "Card dues", value: t.totalCardOwed, cls: "rose" }, { name: "You owe", value: t.totalBorrowed, cls: "amber" },
   ].filter((p) => p.value > 0);
   const total = parts.reduce((s, p) => s + p.value, 0); const C = 2 * Math.PI * 38; let off = 0;
@@ -1850,26 +1981,219 @@ function AddBtn({ onClick, children }) { return <Btn variant="primary" icon="plu
 
 /* ───────────── accounts ───────────── */
 function AccountsView() {
-  const { data, totals: t, openForm, actions, openTxn } = useApp();
-  const add = () => openForm("Add bank account", SCHEMA.account, null, (v) => actions.upsert("accounts", v, null, "Account added"), "Add account");
-  const edit = (a) => openForm("Edit bank account", SCHEMA.account, a, (v) => actions.upsert("accounts", { ...v, id: a.id }, null, "Account updated"));
+  const { data, totals: t, openForm, actions, openTxn, openSheet, closeSheet } = useApp();
+  const add = () => openForm("Add bank account", SCHEMA.account, null, (v) => actions.upsert("accounts", { ...v, kind: "bank" }, null, "Account added"), "Add account");
+  const edit = (a) => openForm(isCash(a) ? "Edit cash in hand" : "Edit bank account", SCHEMA.account, a, (v) => actions.upsert("accounts", { ...v, id: a.id }, null, "Account updated"));
+  const check = (a) => openSheet(<BalanceSheet accId={a.id} onClose={closeSheet} />);
+  const cash = cashAcc(data);
+  const flagged = data.accounts.filter((a) => a.flag).length;
+  const ordered = [...data.accounts].sort((a, b) => (isCash(a) ? 1 : 0) - (isCash(b) ? 1 : 0));
   return (
     <div className="stack">
-      <SectionBar action={<AddBtn onClick={add}>Add account</AddBtn>}>
-        <Stat icon="bank" chipTone="blue" label="Total balance" value={money(t.totalBank)} sub={plural(data.accounts.length, "account")} />
+      <SectionBar action={<div className="btn-row">{!cash && <Btn icon="cash" onClick={() => openSheet(<CashSheet onClose={closeSheet} />)}>Track cash in hand</Btn>}<AddBtn onClick={add}>Add account</AddBtn></div>}>
+        <Stat icon="bank" chipTone="blue" label="In banks" value={money(t.totalInBanks)} sub={plural(data.accounts.filter((a) => !isCash(a)).length, "account")} />
+        {cash && <Stat icon="cash" chipTone="green" label="Cash in hand" value={money(t.totalCash)} sub={cash.lastMatch ? `Counted ${fmtDate(cash.lastMatch)}` : "Not counted yet"} />}
+        <Stat icon="flag" chipTone={flagged ? "amber" : "slate"} label="Don't match" value={flagged ? plural(flagged, "account") : "None"} tone={flagged ? "warn" : undefined} sub={flagged ? "Check and resolve below" : "Check balances now and then"} />
       </SectionBar>
       <Panel flush>
         {data.accounts.length === 0 ? <Empty icon="bank" title="No bank accounts yet" text="Add a savings or current account with today's balance." action={<AddBtn onClick={add}>Add account</AddBtn>} /> : (
           <div className="list">
-            {data.accounts.map((a) => (
-              <Row key={a.id} icon="bank" tone="blue" title={a.name} sub={t.totalBank > 0 && num(a.balance) > 0 ? `${Math.round((num(a.balance) / t.totalBank) * 100)}% of your cash` : undefined}
-                value={money(a.balance)} valueTone={num(a.balance) < 0 ? "neg" : undefined}
-                actions={<><Btn size="sm" icon="flow" onClick={() => openTxn("transfer")}>Transfer</Btn><Btn size="sm" icon="pencil" onClick={() => edit(a)}>Edit</Btn><IconBtn icon="trash" label={`Delete ${a.name}`} className="subtle" onClick={() => actions.remove("accounts", a.id, "Account deleted")} /></>} />
-            ))}
+            {ordered.map((a) => {
+              const left = a.flag ? flagLeft(data, a) : 0;
+              const sub = a.flag ? `${diffText(left, a)} (checked ${fmtDate(a.flag.on)})`
+                : a.lastMatch ? `${isCash(a) ? "Counted" : "Matched your bank"} on ${fmtDate(a.lastMatch)}` : isCash(a) ? "Cash in your wallet" : "Not checked against your bank yet";
+              return (
+                <Row key={a.id} icon={accIcon(a)} tone={isCash(a) ? "green" : "blue"} title={a.name} sub={sub}
+                  badges={a.flag ? <Badge tone="warn">Off by {money(Math.abs(left))}</Badge> : a.lastMatch && daysBetween(parseISO(a.lastMatch), startOfToday()) <= 7 ? <Badge tone="pos">Matches</Badge> : null}
+                  value={money(a.balance)} valueTone={num(a.balance) < 0 ? "neg" : undefined}
+                  actions={<>
+                    <Btn size="sm" variant="soft" icon={a.flag ? "flag" : "scale"} onClick={() => check(a)}>{a.flag ? "Resolve" : isCash(a) ? "Count cash" : "Check balance"}</Btn>
+                    <Btn size="sm" icon="flow" onClick={() => openTxn("transfer", null, { src: "account:" + a.id })}>Transfer</Btn>
+                    <Btn size="sm" icon="pencil" onClick={() => edit(a)}>Edit</Btn>
+                    <IconBtn icon="trash" label={`Delete ${a.name}`} className="subtle" onClick={() => actions.remove("accounts", a.id, "Account deleted")} />
+                  </>} />
+              );
+            })}
           </div>
         )}
       </Panel>
-      <p className="footnote">Editing a balance by hand doesn't create a transaction. Use it to match your bank app when things drift.</p>
+      <p className="footnote">Bank app showing a different number? Tap Check balance and enter what the bank shows. The app works out the difference, so you can flag it and sort it out later, add the entry you missed, or correct the balance.</p>
+    </div>
+  );
+}
+
+/* Compare an account with the real balance; flag, explain or correct the difference */
+function BalanceSheet({ accId, onClose }) {
+  const { data, actions, openTxn } = useApp();
+  const acc = data.accounts.find((a) => a.id === accId);
+  const [checking, setChecking] = useState(() => !(acc && acc.flag));
+  const [actual, setActual] = useState("");
+  const [choice, setChoice] = useState("flag");
+  if (!acc) return null;
+  const cash = isCash(acc);
+  const left = flagLeft(data, acc);
+  const missing = (amount, flagId) => openTxn(amount > 0 ? "expense" : "income", null, {
+    amount: Math.abs(amount), src: "account:" + acc.id, fixes: flagId, title: "Add the missing entry",
+    hint: `${money(Math.abs(amount))} ${cash ? "of cash" : `in ${acc.name}`} isn't explained yet. Add what you ${amount > 0 ? "spent" : "received"}. If it was more than one thing, add one now and resolve again for the rest.`,
+  });
+  if (acc.flag && !checking) {
+    return (
+      <Sheet title={`Resolve ${acc.name}`} onClose={onClose} footer={<Btn variant="ghost" onClick={onClose}>Close</Btn>}>
+        <div className="form-grid">
+          <div className="bal-box warn"><Icon name="flag" size={18} /><div>
+            <b>{diffText(left, acc)}</b>
+            <span>Checked on {fmtDate(acc.flag.on, { day: "numeric", month: "long" })}: the app showed {money(acc.flag.app)}, {cash ? "you counted" : "the bank showed"} {money(acc.flag.actual)}.{Math.abs(left - acc.flag.diff) >= 0.5 ? ` ${money(Math.abs(acc.flag.diff - left))} explained so far.` : ""}</span>
+          </div></div>
+          <div className="opt-list">
+            <button type="button" className="opt-row" onClick={() => missing(left, acc.flag.id)}><Chip tone="blue" icon="plus" size={36} /><span><b>Add the missing entry</b><span>A spend or income you forgot to log.</span></span><Icon name="chevron" size={18} /></button>
+            <button type="button" className="opt-row" onClick={() => { actions.correctBalance(acc.id, left, acc.flag.id); onClose(); }}><Chip tone="slate" icon="sliders" size={36} /><span><b>Correct the balance by {money(Math.abs(left))}</b><span>Not counted as spending or income. Use it when you can't trace the difference.</span></span><Icon name="chevron" size={18} /></button>
+            <button type="button" className="opt-row" onClick={() => setChecking(true)}><Chip tone="green" icon="scale" size={36} /><span><b>{cash ? "Count again" : "Check again"}</b><span>Enter the {cash ? "cash you have" : "bank balance"} now.</span></span><Icon name="chevron" size={18} /></button>
+            <button type="button" className="opt-row" onClick={() => { actions.dismissFlag(acc.id); onClose(); }}><Chip tone="rose" icon="x" size={36} /><span><b>Remove the flag</b><span>Keep the balance as it is.</span></span><Icon name="chevron" size={18} /></button>
+          </div>
+        </div>
+      </Sheet>
+    );
+  }
+  const has = actual.trim() !== "" && !isNaN(Number(actual));
+  const diff = has ? round2(num(acc.balance) - num(actual)) : 0;
+  const match = has && Math.abs(diff) < 0.5;
+  const submit = () => {
+    if (!has) return;
+    if (match) { actions.matchBalance(acc.id); onClose(); return; }
+    if (choice === "correct") { actions.correctBalance(acc.id, diff, null); onClose(); return; }
+    const id = actions.flagBalance(acc.id, actual);
+    if (choice === "missing") missing(diff, id); else onClose();
+  };
+  const label = !has ? (cash ? "Save count" : "Check") : match ? "Mark as matching" : choice === "flag" ? "Flag the difference" : choice === "missing" ? "Next: add the entry" : `Correct by ${money(Math.abs(diff))}`;
+  return (
+    <Sheet title={cash ? "Count your cash" : `Check ${acc.name}`} onClose={onClose}
+      footer={<><Btn variant="ghost" onClick={onClose}>Cancel</Btn><Btn variant="primary" icon="check" disabled={!has} onClick={submit}>{label}</Btn></>}>
+      <div className="form-grid" onKeyDown={enterSubmits(submit)}>
+        <div className="bal-row"><span>The app shows</span><b className="num">{money(acc.balance)}</b></div>
+        <Field label={cash ? "Cash you counted" : `Balance in your ${acc.name} app right now`} htmlFor="bal-actual">
+          <MoneyInput id="bal-actual" big value={actual} onChange={setActual} autoFocus />
+        </Field>
+        {has && (match ? (
+          <div className="bal-box pos"><Icon name="check" size={18} /><div><b>It matches.</b><span>{cash ? "Your cash" : acc.name} and the app agree.</span></div></div>
+        ) : (
+          <>
+            <div className="bal-box warn"><Icon name="alert" size={18} /><div><b>{diffText(diff, acc)}.</b><span>{diff > 0 ? "Usually a spend you haven't logged yet." : "Usually money received that you haven't logged, like a refund or interest."}</span></div></div>
+            <div className="opt-list" role="radiogroup" aria-label="What to do with the difference">
+              {[
+                { v: "flag", icon: "flag", tone: "amber", t: "Flag it for later", d: "Marks the account as off, so you can work it out when you have time." },
+                { v: "missing", icon: "plus", tone: "blue", t: "Add the missing entry", d: "Log the spend or income you forgot." },
+                { v: "correct", icon: "sliders", tone: "slate", t: "Correct the balance", d: "Sets the app to match. Not counted as spending or income." },
+              ].map((o) => (
+                <button key={o.v} type="button" role="radio" aria-checked={choice === o.v} className={`opt-row${choice === o.v ? " on" : ""}`} onClick={() => setChoice(o.v)}>
+                  <Chip tone={o.tone} icon={o.icon} size={36} /><span><b>{o.t}</b><span>{o.d}</span></span><span className="radio-dot" />
+                </button>
+              ))}
+            </div>
+          </>
+        ))}
+      </div>
+    </Sheet>
+  );
+}
+
+/* Cash in hand: the wallet as an account, with the common moves one tap away */
+function CashSheet({ onClose }) {
+  const { data, actions, openTxn, openSheet, closeSheet } = useApp();
+  const cash = cashAcc(data);
+  const [start, setStart] = useState("");
+  if (!cash) {
+    const create = () => actions.upsert("accounts", { name: "Cash in hand", kind: "cash", balance: num(start), lastMatch: todayISO() }, null, "Cash in hand added");
+    return (
+      <Sheet title="Cash in hand" onClose={onClose} footer={<><Btn variant="ghost" onClick={onClose}>Cancel</Btn><Btn variant="primary" icon="check" onClick={create}>Start tracking cash</Btn></>}>
+        <div className="form-grid" onKeyDown={enterSubmits(create)}>
+          <p className="muted-p">Track the cash in your wallet like an account. Cash spends come off it, ATM withdrawals add to it, and you can count it now and then to see if anything went unlogged.</p>
+          <Field label="Cash you have right now" htmlFor="cash-start"><MoneyInput id="cash-start" big value={start} onChange={setStart} autoFocus /></Field>
+        </div>
+      </Sheet>
+    );
+  }
+  const bank = data.accounts.find((a) => !isCash(a));
+  const src = "account:" + cash.id, bankKey = bank ? "account:" + bank.id : "";
+  const recent = data.transactions.filter((t) => effectOn(t, cash.id) !== 0).slice(0, 5);
+  const moves = [
+    { icon: "bank", tone: "blue", label: "Withdraw from bank", on: () => openTxn("transfer", null, { kind: "transfer", src: bankKey, to: src, title: "Withdraw cash", note: "ATM withdrawal" }), off: !bank },
+    { icon: "out", tone: "rose", label: "Spent cash", on: () => openTxn("expense", null, { kind: "expense", src, title: "Spent cash" }) },
+    { icon: "in", tone: "green", label: "Got cash", on: () => openTxn("income", null, { kind: "income", src, title: "Got cash" }) },
+    { icon: "flow", tone: "violet", label: "Deposit to bank", on: () => openTxn("transfer", null, { kind: "transfer", src, to: bankKey, title: "Deposit cash" }), off: !bank },
+  ];
+  const left = flagLeft(data, cash);
+  return (
+    <Sheet title="Cash in hand" onClose={onClose}>
+      <div className="form-grid">
+        <div className="cash-hero">
+          <span>In your wallet</span>
+          <b className="num">{money(cash.balance)}</b>
+          <span className={cash.flag ? "t-warn" : ""}>{cash.flag ? `${diffText(left, cash)}` : cash.lastMatch ? `Last counted ${fmtDate(cash.lastMatch, { day: "numeric", month: "long" })}` : "Not counted yet"}</span>
+        </div>
+        <div className="cash-moves">
+          {moves.map((m) => <button key={m.label} type="button" className="quick-btn" disabled={m.off} onClick={m.on}><Chip tone={m.tone} icon={m.icon} size={42} /><span>{m.label}</span></button>)}
+        </div>
+        <Btn icon={cash.flag ? "flag" : "scale"} onClick={() => openSheet(<BalanceSheet accId={cash.id} onClose={closeSheet} />)}>{cash.flag ? "Resolve the difference" : "Count your cash"}</Btn>
+        {recent.length > 0 && <div><h4 className="sub-h">Recent cash</h4><div className="list list-tight">{recent.map((tx) => <TxnRow key={tx.id} tx={tx} />)}</div></div>}
+      </div>
+    </Sheet>
+  );
+}
+
+/* Settings: reminders to log transactions (Android and desktop) */
+function RemindersBlock() {
+  const { rem, setRem, enableReminders, showToast, data } = useApp();
+  const b = remBridge();
+  const dk = window.LedgerDesktop;
+  const [startup, setStartup] = useState(null);
+  useEffect(() => { if (dk && dk.getStartup) Promise.resolve(dk.getStartup()).then((v) => setStartup(!!v)).catch(() => {}); }, []);
+  if (!b) return (
+    <div className="settings-block"><h4 className="block-h">Reminders</h4><p className="field-hint">Reminders to log your transactions work in the Android and desktop apps.</p></div>
+  );
+  const upd = (patch) => setRem((r) => ({ ...r, ...patch }));
+  const toggle = async (field, on) => { if (on) await enableReminders(field); else upd({ [field]: false }); };
+  const next = planReminders(rem, lastEntryAt(data))[0];
+  const test = async () => {
+    const ok = await enableReminders(rem.on ? "on" : rem.weekly ? "weekly" : "on");
+    if (!ok) return;
+    try { await b.testNotify("Update The Ledger", "This is how reminders look. Tap one to add an entry."); showToast("Test reminder sent"); } catch (e) { showToast("Couldn't send a test reminder."); }
+  };
+  return (
+    <div className="settings-block">
+      <h4 className="block-h">Reminders</h4>
+      <label className="switch-row">
+        <span><b>Remind me to log transactions</b><span className="field-hint">Every day at the times below. Tap a reminder to add an entry.</span></span>
+        <input type="checkbox" className="switch" checked={rem.on} onChange={(e) => toggle("on", e.target.checked)} />
+      </label>
+      {rem.on && (
+        <>
+          <div className="time-list">
+            {rem.times.map((tm, i) => (
+              <div key={i} className="time-row">
+                <input type="time" className="input" aria-label={`Reminder ${i + 1}`} value={tm} onChange={(e) => upd({ times: rem.times.map((x, j) => (j === i ? e.target.value : x)) })} />
+                {rem.times.length > 1 && <IconBtn icon="x" label="Remove this time" className="subtle" onClick={() => upd({ times: rem.times.filter((_, j) => j !== i) })} />}
+              </div>
+            ))}
+            {rem.times.length < 5 && <Btn size="sm" icon="plus" onClick={() => upd({ times: [...rem.times, "20:00"] })}>Add a time</Btn>}
+          </div>
+          <label className="switch-row">
+            <span><b>Skip if I've just logged something</b><span className="field-hint">No reminder if you added an entry in the 2 hours before it.</span></span>
+            <input type="checkbox" className="switch" checked={rem.skipRecent} onChange={(e) => upd({ skipRecent: e.target.checked })} />
+          </label>
+        </>
+      )}
+      <label className="switch-row">
+        <span><b>Weekly balance check</b><span className="field-hint">Sundays at 8 PM: compare your bank apps and cash with the app.</span></span>
+        <input type="checkbox" className="switch" checked={rem.weekly} onChange={(e) => toggle("weekly", e.target.checked)} />
+      </label>
+      {PLATFORM === "desktop" && startup !== null && (
+        <label className="switch-row">
+          <span><b>Start with my computer</b><span className="field-hint">Opens quietly in the tray, so reminders arrive even when the window is closed.</span></span>
+          <input type="checkbox" className="switch" checked={startup} onChange={(e) => { const v = e.target.checked; setStartup(v); Promise.resolve(dk.setStartup(v)).catch(() => {}); }} />
+        </label>
+      )}
+      {(rem.on || rem.weekly) && next && <span className="field-hint">Next reminder: {new Date(next.at).toLocaleString("en-IN", { weekday: "short", hour: "numeric", minute: "2-digit" })}.</span>}
+      <div className="btn-row"><Btn size="sm" icon="bell" onClick={test}>Send a test reminder</Btn></div>
     </div>
   );
 }

@@ -1,5 +1,5 @@
 /* The Ledger service worker: keeps the web app working offline. */
-const VERSION = "1a363aba83";
+const VERSION = "2dceb979c3";
 const SHELL = "ledger-shell-" + VERSION;
 const FONTS = "ledger-fonts";
 const FILES = ["./", "./index.html", "./manifest.webmanifest", "./icons/icon-192.png", "./icons/icon-512.png", "./icons/maskable-512.png", "./icons/apple-touch-icon.png", "./icons/out-96.png", "./icons/in-96.png", "./icons/transfer-96.png"];
